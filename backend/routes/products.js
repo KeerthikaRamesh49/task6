@@ -1,3 +1,9 @@
+/**
+ * Product Routes
+ * Handles CRUD operations for products with search, filtering, and pagination
+ * Includes role-based access control for different user types
+ */
+
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const { body, validationResult, query } = require('express-validator');
@@ -6,14 +12,16 @@ const User = require('../models/User');
 
 const router = express.Router();
 
-// Middleware to check authentication
+// Middleware: Authenticate JWT token
 const authenticate = (req, res, next) => {
+  // Extract token from Authorization header
   const token = req.header('Authorization')?.replace('Bearer ', '');
   if (!token) {
     return res.status(401).json({ message: 'No token provided' });
   }
 
   try {
+    // Verify and decode JWT token
     const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your-secret-key');
     req.user = decoded;
     next();
@@ -22,9 +30,10 @@ const authenticate = (req, res, next) => {
   }
 };
 
-// Middleware to check roles
+// Middleware: Authorize based on user roles
 const authorize = (...roles) => {
   return (req, res, next) => {
+    // Check if user's role is in the allowed roles list
     if (!roles.includes(req.user.role)) {
       return res.status(403).json({ message: 'Access denied' });
     }
@@ -32,8 +41,9 @@ const authorize = (...roles) => {
   };
 };
 
-// Get all products with search and filters
+// GET /api/products - Get all products with search and filters
 router.get('/', [
+  // Query parameter validation using express-validator
   query('search').optional().isString(),
   query('category').optional().isString(),
   query('minPrice').optional().isFloat({ min: 0 }),
@@ -43,11 +53,13 @@ router.get('/', [
   query('limit').optional().isInt({ min: 1, max: 100 })
 ], async (req, res) => {
   try {
+    // Check for validation errors
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
       return res.status(400).json({ errors: errors.array() });
     }
 
+    // Extract query parameters with defaults
     const {
       search,
       category,
@@ -58,40 +70,45 @@ router.get('/', [
       limit = 10
     } = req.query;
 
+    // Base query: only active products
     let query = { isActive: true };
 
-    // Text search
+    // Add text search if provided (uses MongoDB text index)
     if (search) {
       query.$text = { $search: search };
     }
 
-    // Category filter
+    // Add category filter
     if (category) {
       query.category = category;
     }
 
-    // Price range filter
+    // Add price range filter
     if (minPrice !== undefined || maxPrice !== undefined) {
       query.price = {};
       if (minPrice !== undefined) query.price.$gte = parseFloat(minPrice);
       if (maxPrice !== undefined) query.price.$lte = parseFloat(maxPrice);
     }
 
-    // Seller filter
+    // Add seller filter
     if (seller) {
       query.seller = seller;
     }
 
+    // Calculate pagination offset
     const skip = (page - 1) * limit;
 
+    // Execute query with population, sorting, and pagination
     const products = await Product.find(query)
-      .populate('seller', 'name email')
-      .sort({ createdAt: -1 })
+      .populate('seller', 'name email') // Populate seller info
+      .sort({ createdAt: -1 }) // Sort by newest first
       .skip(skip)
       .limit(parseInt(limit));
 
+    // Get total count for pagination info
     const total = await Product.countDocuments(query);
 
+    // Return products with pagination metadata
     res.json({
       products,
       pagination: {
@@ -106,9 +123,10 @@ router.get('/', [
   }
 });
 
-// Get single product
+// GET /api/products/:id - Get single product by ID
 router.get('/:id', async (req, res) => {
   try {
+    // Find product by ID and populate seller information
     const product = await Product.findById(req.params.id)
       .populate('seller', 'name email');
 
@@ -122,8 +140,9 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// Create product
+// POST /api/products - Create new product (admin and seller only)
 router.post('/', authenticate, authorize('admin', 'seller'), [
+  // Input validation for product creation
   body('name').trim().isLength({ min: 2 }).withMessage('Name must be at least 2 characters'),
   body('description').trim().isLength({ min: 10 }).withMessage('Description must be at least 10 characters'),
   body('category').trim().isLength({ min: 2 }).withMessage('Category is required'),
@@ -131,15 +150,18 @@ router.post('/', authenticate, authorize('admin', 'seller'), [
   body('stock').isInt({ min: 0 }).withMessage('Stock must be a non-negative integer')
 ], async (req, res) => {
   try {
+    // Check for validation errors
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
       return res.status(400).json({ errors: errors.array() });
     }
 
+    // Add seller ID from authenticated user to product data
     const productData = { ...req.body, seller: req.user.userId };
     const product = new Product(productData);
     await product.save();
 
+    // Populate seller information for response
     await product.populate('seller', 'name email');
 
     res.status(201).json({
@@ -151,8 +173,9 @@ router.post('/', authenticate, authorize('admin', 'seller'), [
   }
 });
 
-// Update product
+// PUT /api/products/:id - Update product (admin and seller only)
 router.put('/:id', authenticate, authorize('admin', 'seller'), [
+  // Optional validation for product updates (all fields are optional)
   body('name').optional().trim().isLength({ min: 2 }).withMessage('Name must be at least 2 characters'),
   body('description').optional().trim().isLength({ min: 10 }).withMessage('Description must be at least 10 characters'),
   body('category').optional().trim().isLength({ min: 2 }).withMessage('Category is required'),
@@ -160,24 +183,28 @@ router.put('/:id', authenticate, authorize('admin', 'seller'), [
   body('stock').optional().isInt({ min: 0 }).withMessage('Stock must be a non-negative integer')
 ], async (req, res) => {
   try {
+    // Check for validation errors
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
       return res.status(400).json({ errors: errors.array() });
     }
 
+    // Find the product to update
     const product = await Product.findById(req.params.id);
     if (!product) {
       return res.status(404).json({ message: 'Product not found' });
     }
 
-    // Check if user is authorized to update this product
+    // Authorization check: admin can update any product, seller can only update their own
     if (req.user.role !== 'admin' && product.seller.toString() !== req.user.userId) {
       return res.status(403).json({ message: 'Not authorized to update this product' });
     }
 
+    // Update product with new data
     Object.assign(product, req.body);
     await product.save();
 
+    // Populate seller information for response
     await product.populate('seller', 'name email');
 
     res.json({
@@ -189,19 +216,21 @@ router.put('/:id', authenticate, authorize('admin', 'seller'), [
   }
 });
 
-// Delete product
+// DELETE /api/products/:id - Delete product (admin and seller only)
 router.delete('/:id', authenticate, authorize('admin', 'seller'), async (req, res) => {
   try {
+    // Find the product to delete
     const product = await Product.findById(req.params.id);
     if (!product) {
       return res.status(404).json({ message: 'Product not found' });
     }
 
-    // Check if user is authorized to delete this product
+    // Authorization check: admin can delete any product, seller can only delete their own
     if (req.user.role !== 'admin' && product.seller.toString() !== req.user.userId) {
       return res.status(403).json({ message: 'Not authorized to delete this product' });
     }
 
+    // Delete the product from database
     await Product.findByIdAndDelete(req.params.id);
 
     res.json({ message: 'Product deleted successfully' });
@@ -210,4 +239,5 @@ router.delete('/:id', authenticate, authorize('admin', 'seller'), async (req, re
   }
 });
 
+// Export the router for use in the main server file
 module.exports = router;
